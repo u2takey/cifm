@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+
+# Swift / Xcode
+macos/.build/
+macos/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Go / Sidecar
+sidecar/bin/
+sidecar/dist/
+sidecar/*.exe
+sidecar/cifm-sidecar
+
+# Build & packaging outputs
+dist/
+
+# Runtime local data & secrets (cookies, tokens, SQLite DB)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+cookies.json
+soda-identity.json
+.env
+.env.local

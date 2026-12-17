@@ -1,0 +1,88 @@
+package provider
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+func TestParseSodaVideoModelQualitySelection(t *testing.T) {
+	stdURL := base64.StdEncoding.EncodeToString([]byte("https://cdn.example.com/std.m4a"))
+	hqURL := "https://cdn.example.com/hq.flac"
+	vm := map[string]any{
+		"video_duration": 215.5,
+		"video_list": map[string]any{
+			"video_1": map[string]any{
+				"main_url": stdURL,
+				"spade_a":  "auth_std",
+				"vtype":    "m4a",
+				"quality":  "standard",
+				"bitrate":  128000,
+			},
+			"video_2": map[string]any{
+				"main_url": hqURL,
+				"spade_a":  "auth_hq",
+				"vtype":    "flac",
+				"quality":  "lossless",
+				"bitrate":  960000,
+			},
+		},
+	}
+	rawInner, _ := json.Marshal(vm)
+	wrapped, _ := json.Marshal(string(rawInner))
+
+	hq := parseSodaVideoModel(wrapped, "lossless")
+	if hq == nil || hq.URL != hqURL || hq.Bitrate != 960000 {
+		t.Fatalf("expected lossless stream, got %+v", hq)
+	}
+
+	std := parseSodaVideoModel(wrapped, "standard")
+	if std == nil || std.URL != "https://cdn.example.com/std.m4a" || std.Bitrate != 128000 {
+		t.Fatalf("expected standard stream, got %+v", std)
+	}
+}
+
+func TestSodaAudioCacheEviction(t *testing.T) {
+	p := NewSodaProvider(nil, nil, "")
+	now := time.Now()
+	p.audioMu.Lock()
+	p.audioCache["expired"] = &decryptedAudioEntry{
+		expiresAt: now.Add(-time.Minute),
+		lastUsed:  now,
+	}
+	p.audioCache["k1"] = &decryptedAudioEntry{
+		expiresAt: now.Add(time.Hour),
+		lastUsed:  now.Add(-3 * time.Minute),
+	}
+	p.audioCache["k2"] = &decryptedAudioEntry{
+		expiresAt: now.Add(time.Hour),
+		lastUsed:  now.Add(-2 * time.Minute),
+	}
+	p.audioCache["k3"] = &decryptedAudioEntry{
+		expiresAt: now.Add(time.Hour),
+		lastUsed:  now.Add(-1 * time.Minute),
+	}
+	p.evictAudioCacheLocked(2)
+	p.audioMu.Unlock()
+
+	if _, ok := p.audioCache["expired"]; ok {
+		t.Fatal("expected expired entry to be evicted")
+	}
+	if _, ok := p.audioCache["k1"]; ok {
+		t.Fatal("expected oldest LRU entry k1 to be evicted")
+	}
+	if len(p.audioCache) != 2 {
+		t.Fatalf("expected 2 entries remaining, got %d", len(p.audioCache))
+	}
+}
+
+func TestExtractCookieAndQQUIN(t *testing.T) {
+	ck := "foo=bar; o_cookie=o00123456; __csrf=xyz999"
+	if got := extractCookieValue(ck, "__csrf"); got != "xyz999" {
+		t.Fatalf("unexpected csrf: %q", got)
+	}
+	if got := extractQQUIN(ck); got != "123456" {
+		t.Fatalf("unexpected qq uin: %q", got)
+	}
+}
