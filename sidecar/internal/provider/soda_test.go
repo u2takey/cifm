@@ -86,3 +86,17 @@ func TestExtractCookieAndQQUIN(t *testing.T) {
 		t.Fatalf("unexpected qq uin: %q", got)
 	}
 }
+
+func TestDetectAudioContentType(t *testing.T) {
+	m4aHeader := []byte{0x00, 0x00, 0x00, 0x1c, 'f', 't', 'y', 'p', 'M', '4', 'A', ' '}
+	if got := detectAudioContentType("m4a", m4aHeader); got != "audio/mp4" {
+		t.Fatalf("expected audio/mp4 for m4a ftyp, got %q", got)
+	}
+	flacHeader := []byte{'f', 'L', 'a', 'C', 0, 0, 0, 0}
+	if got := detectAudioContentType("m4a", flacHeader); got != "audio/flac" {
+		t.Fatalf("expected audio/flac for fLaC magic, got %q", got)
+	}
+	if got := detectAudioContentType(".mp3", nil); got != "audio/mpeg" {
+		t.Fatalf("expected audio/mpeg for mp3 ext, got %q", got)
+	}
+}

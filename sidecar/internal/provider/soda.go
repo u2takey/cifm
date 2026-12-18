@@ -446,8 +446,47 @@ func (p *SodaProvider) ServeDecryptedAudio(ctx context.Context, trackID string, 
 	if err != nil {
 		return err
 	}
+	// Explicitly set Content-Type before http.ServeContent. On macOS, mime.TypeByExtension(".m4a")
+	// returns "audio/mp4a-latm", which causes AVPlayer to reject ISO MP4/M4A containers (-11828).
+	w.Header().Set("Content-Type", detectAudioContentType(entry.ext, entry.data))
 	http.ServeContent(w, r, trackID+"."+entry.ext, entry.modTime, bytes.NewReader(entry.data))
 	return nil
+}
+
+func detectAudioContentType(ext string, data []byte) string {
+	// Sniff actual container magic bytes first so mismatched metadata cannot break AVPlayer.
+	if len(data) >= 8 && string(data[4:8]) == "ftyp" {
+		return "audio/mp4"
+	}
+	if len(data) >= 4 && string(data[:4]) == "fLaC" {
+		return "audio/flac"
+	}
+	if len(data) >= 3 && string(data[:3]) == "ID3" {
+		return "audio/mpeg"
+	}
+	if len(data) >= 4 && string(data[:4]) == "OggS" {
+		return "audio/ogg"
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
+		return "audio/wav"
+	}
+
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "m4a", "mp4":
+		return "audio/mp4"
+	case "flac":
+		return "audio/flac"
+	case "mp3":
+		return "audio/mpeg"
+	case "aac":
+		return "audio/aac"
+	case "wav":
+		return "audio/wav"
+	case "ogg":
+		return "audio/ogg"
+	default:
+		return "audio/mp4"
+	}
 }
 
 func (p *SodaProvider) loadDecryptedAudio(ctx context.Context, trackID string, quality string) (*decryptedAudioEntry, error) {
