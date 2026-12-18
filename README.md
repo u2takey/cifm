@@ -6,6 +6,27 @@
 
 ---
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/history.png" alt="播放历史与跨源换源" width="100%" /><br />
+      <sub><b>播放历史 & 跨平台换源</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/accounts.png" alt="三平台账号管理" width="100%" /><br />
+      <sub><b>三平台账号 & 本机汽水登录态</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/stats.png" alt="听歌统计与动态权重" width="100%" /><br />
+      <sub><b>近 14 天统计 & 混排权重偏置</b></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 核心特性
 
 ### 1. 灵动岛与菜单栏极简交互
