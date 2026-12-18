@@ -69,6 +69,24 @@ final class CiFmCoreTests: XCTestCase {
         XCTAssertEqual(LyricsParser.activeIndex(in: lines, at: 6.0), 1)
     }
 
+    func testLyricsParserParsesVerbatimLRCWithTrailingTimestamps() {
+        let raw = """
+        [ti:茫]
+        [ar:李润祺]
+        [00:15.100]风[00:15.400]吹[00:15.700]过[00:16.200]
+        [01:04.120]怎[01:04.400]么[01:04.680]还[01:05.000]不[01:05.320]清[01:05.600]醒[01:06.100]
+        [02:10.00]<02:10.20>最后一<02:11.00>句
+        """
+        let lines = LyricsParser.parse(raw)
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines[0].text, "风吹过")
+        XCTAssertEqual(lines[0].timeSec, 15.1, accuracy: 0.01)
+        XCTAssertEqual(lines[1].text, "怎么还不清醒")
+        XCTAssertEqual(lines[1].timeSec, 64.12, accuracy: 0.01)
+        XCTAssertEqual(lines[2].text, "最后一句")
+        XCTAssertEqual(LyricsParser.activeIndex(in: lines, at: 64.5), 1)
+    }
+
     func testCircuitBreakerTripsAndResets() {
         let cb = CircuitBreaker()
         XCTAssertFalse(cb.isTripped)

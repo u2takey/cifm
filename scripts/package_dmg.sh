@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="CiFm"
-VERSION="0.1.0"
+VERSION="1.0.0"
 ARCH_TAG="$(uname -m)"
 OUT_DIR="$ROOT_DIR/dist"
 APP_DIR="$OUT_DIR/$APP_NAME.app"

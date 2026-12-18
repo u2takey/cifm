@@ -451,7 +451,7 @@ public final class AppCoordinator: ObservableObject {
         } else if circuitBreakerTripped {
             statusMessage = "AI 连续跳过已熔断，暂放行当前曲目"
         } else {
-            statusMessage = "\(item.recommendedTrack.source.displayName) · \(settings.radioChannel.displayName)"
+            statusMessage = ""
         }
 
         fetchLyrics(for: item)

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="CiFm"
 BUNDLE_ID="com.u2takey.cifm"
-VERSION="0.1.0"
+VERSION="1.0.0"
 BUILD_NUMBER="1"
 OUT_DIR="$ROOT_DIR/dist"
 APP_DIR="$OUT_DIR/$APP_NAME.app"

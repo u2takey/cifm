@@ -198,7 +198,7 @@ struct NotchRootView: View {
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
 
                 VStack(alignment: .leading, spacing: 3.5) {
-                    // Row 1 (short, stays left of the notch): AI risk + source badge
+                    // Row 1 (short, stays left of the notch): AI risk
                     if let item = coordinator.currentItem {
                         let dec = item.decision
                         HStack(spacing: 5) {
@@ -207,15 +207,10 @@ struct NotchRootView: View {
                                 .foregroundStyle(riskColor(dec.score))
                                 .help(dec.summaryReason)
 
-                            sourceBadge(item.recommendedTrack.source)
-
-                            if item.isFallback {
-                                Text("→\(item.playbackTrack.source.shortBadge)")
-                                    .font(.system(size: 9.5, weight: .medium))
-                                    .foregroundStyle(Color(hex: "#F5A524"))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color(hex: "#F5A524").opacity(0.14), in: Capsule())
+                            if dec.allowedByPolicy {
+                                Text(dec.category.displayName)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.45))
                             }
                         }
                     } else {
@@ -240,17 +235,28 @@ struct NotchRootView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    coordinator.notchState = .compact
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.42))
-                        .frame(width: 24, height: 24)
-                        .background(Color.white.opacity(0.06), in: Circle())
+                // Right-aligned source indicator + collapse button
+                VStack(alignment: .trailing, spacing: 6) {
+                    HStack(spacing: 6) {
+                        if let item = coordinator.currentItem {
+                            sourcePill(item.recommendedTrack.source, fallback: item.isFallback ? item.playbackTrack.source : nil)
+                        }
+
+                        Button {
+                            coordinator.notchState = .compact
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.42))
+                                .frame(width: 24, height: 24)
+                                .background(Color.white.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起")
+                    }
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
-                .help("收起")
+                .frame(height: 56)
             }
 
             if coordinator.circuitBreakerTripped {
@@ -536,13 +542,31 @@ struct NotchRootView: View {
         .help(help)
     }
 
-    private func sourceBadge(_ source: MusicSource) -> some View {
-        Text(source.shortBadge)
-            .font(.system(size: 9.5, weight: .medium))
-            .padding(.horizontal, 5.5)
-            .padding(.vertical, 1.5)
-            .background(Color.white.opacity(0.09), in: Capsule())
-            .foregroundStyle(.white.opacity(0.68))
+    private func sourcePill(_ source: MusicSource, fallback: MusicSource?) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: sourceIconName(source))
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.75))
+            Text(source.displayName)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.82))
+            if let fallback {
+                Text("→\(fallback.shortBadge)")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color(hex: "#F5A524"))
+            }
+        }
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 3.5)
+        .background(Color.white.opacity(0.08), in: Capsule())
+    }
+
+    private func sourceIconName(_ source: MusicSource) -> String {
+        switch source {
+        case .netease: return "music.note"
+        case .qq: return "music.quarternote.3"
+        case .soda: return "sparkles"
+        }
     }
 
     private func riskColor(_ score: Int) -> Color {
@@ -593,6 +617,10 @@ struct LyricsTabView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 16)
+                }
+                .onAppear {
+                    guard let activeIdx, activeIdx < coordinator.currentLyrics.count else { return }
+                    proxy.scrollTo(coordinator.currentLyrics[activeIdx].id, anchor: .center)
                 }
                 .onChange(of: activeIdx) { _, newIdx in
                     guard let newIdx, newIdx < coordinator.currentLyrics.count else { return }

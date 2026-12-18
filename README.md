@@ -130,8 +130,8 @@ cd ../macos && swift run CiFm
 
 打包产物输出至 `dist/`：
 - `dist/CiFm.app`
-- `dist/CiFm-v0.1.0-<arch>.zip`
-- `dist/CiFm-v0.1.0-<arch>.dmg`
+- `dist/CiFm-v1.0.0-<arch>.zip`
+- `dist/CiFm-v1.0.0-<arch>.dmg`
 
 > 自签安装包首次打开若 macOS 提示“无法验证开发者”，可执行 `xattr -cr /Applications/CiFm.app` 后打开。
 

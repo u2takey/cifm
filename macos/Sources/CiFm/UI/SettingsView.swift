@@ -110,7 +110,7 @@ struct SettingsView: View {
 
             Spacer()
 
-            Text("v0.1.0")
+            Text("v1.0.0")
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.28))
                 .padding(.horizontal, 18)
