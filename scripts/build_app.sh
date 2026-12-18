@@ -19,7 +19,7 @@ echo "==> 2. Building Go sidecar (cifm-sidecar)..."
 (
   cd "$ROOT_DIR/sidecar"
   mkdir -p bin
-  go build -ldflags="-s -w" -o bin/cifm-sidecar ./cmd/cifm-sidecar
+  go build -trimpath -ldflags="-s -w" -o bin/cifm-sidecar ./cmd/cifm-sidecar
 )
 SIDECAR_BIN="$ROOT_DIR/sidecar/bin/cifm-sidecar"
 if [[ ! -f "$SIDECAR_BIN" ]]; then
