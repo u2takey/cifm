@@ -16,6 +16,56 @@ final class CiFmCoreTests: XCTestCase {
         XCTAssertEqual(decision.category, .aiCover)
     }
 
+    func testHeuristicDetectsQishuiMetadataAIFingerprints() {
+        let engine = HeuristicRuleEngine()
+        let now = Date(timeIntervalSince1970: 1_797_926_400) // 2026-12-22
+        let recentBatchRel = Int64(1_797_926_400 - 86400 * 30) / 86400 * 86400 + 2 // % 86400 == 2
+
+        let aiCover = Track(
+            source: .soda,
+            id: "7580000000000000001",
+            name: "如果你(后朋克现场重新编曲版)",
+            artist: "沈知晚, 7paste",
+            artistId: "7490000000000000123",
+            durationSec: 195,
+            extra: [
+                "has_song_maker_team": "1",
+                "composers": "沈知晚",
+                "lyricists": "/",
+                "release_date": "\(recentBatchRel)",
+                "has_audition_info": "0",
+                "count_collected": "820",
+                "count_comment": "12",
+                "sim_id": "6900000000000000000"
+            ]
+        )
+        let dAI = engine.evaluate(track: aiCover, settings: .default, now: now)
+        XCTAssertEqual(dAI.action, .skip)
+        XCTAssertEqual(dAI.category, .aiCover)
+        XCTAssertGreaterThanOrEqual(dAI.score, 90)
+
+        let classicHuman = Track(
+            source: .soda,
+            id: "6500000000000000001",
+            name: "晴天",
+            artist: "周杰伦",
+            artistId: "6500000000000000002",
+            durationSec: 269,
+            extra: [
+                "has_song_maker_team": "1",
+                "composers": "周杰伦",
+                "lyricists": "周杰伦",
+                "release_date": "1059609600", // 2003
+                "has_audition_info": "1",
+                "count_collected": "500000",
+                "count_comment": "20000"
+            ]
+        )
+        let dHuman = engine.evaluate(track: classicHuman, settings: .default, now: now)
+        XCTAssertEqual(dHuman.action, .allow)
+        XCTAssertEqual(dHuman.score, 0)
+    }
+
     func testDualSourceStatsAttribution() {
         let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("cifm-test-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
@@ -148,5 +198,49 @@ final class CiFmCoreTests: XCTestCase {
         let dWhitelist = await pipeline.evaluateFast(track: greyTrack, settings: normalSettings)
         XCTAssertEqual(dWhitelist.action, .allow)
         XCTAssertEqual(dWhitelist.source, .whitelist)
+    }
+
+    func testFlattenAndDeduplicateFavoritesPrefersVIPSource() {
+        let qqNonVIP = Track(source: .qq, id: "qq1", name: "晴天 (Live)", artist: "周杰伦", durationSec: 269)
+        let neteaseVIP = Track(source: .netease, id: "ne1", name: "晴天", artist: "周杰伦", durationSec: 269)
+        let sodaOnly = Track(source: .soda, id: "sd1", name: "夜曲", artist: "周杰伦", durationSec: 226)
+
+        let flattened = RadioMixer.flattenAndDeduplicateFavorites(
+            [qqNonVIP, sodaOnly, neteaseVIP],
+            vipSources: [.netease, .soda]
+        )
+        XCTAssertEqual(flattened.count, 2)
+        // Duplicate "晴天" should prefer NetEase (VIP) over QQ (non-VIP)
+        XCTAssertEqual(flattened[0].source, .netease)
+        XCTAssertEqual(flattened[0].id, "ne1")
+        XCTAssertEqual(flattened[1].source, .soda)
+    }
+
+    func testFavoritesSnapshotPersistsInDatabase() {
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("cifm-fav-cache-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let db = HistoryDatabase(databaseURL: tmpURL)
+        XCTAssertNil(db.loadFavoritesSnapshot())
+
+        let snapshot = AggregatedFavorites(
+            total: 2,
+            counts: ["netease": 1, "soda": 1],
+            errors: [:],
+            tracks: [
+                Track(source: .netease, id: "1", name: "晴天", artist: "周杰伦", durationSec: 269),
+                Track(source: .soda, id: "2", name: "夜曲", artist: "周杰伦", durationSec: 226)
+            ]
+        )
+        db.saveFavoritesSnapshot(snapshot)
+
+        let loaded = db.loadFavoritesSnapshot()
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.snapshot.total, 2)
+        XCTAssertEqual(loaded?.snapshot.tracks.count, 2)
+        XCTAssertEqual(loaded?.snapshot.counts["netease"], 1)
+
+        db.clearFavoritesSnapshot()
+        XCTAssertNil(db.loadFavoritesSnapshot())
     }
 }

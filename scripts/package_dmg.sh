@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="CiFm"
-VERSION="1.0.1"
+VERSION="1.1.0"
 ARCH_TAG="$(uname -m)"
 OUT_DIR="$ROOT_DIR/dist"
 APP_DIR="$OUT_DIR/$APP_NAME.app"
@@ -42,7 +42,7 @@ echo "==> Creating ZIP archive: $ZIP_PATH"
 (cd "$STAGING_DIR" && ditto -c -k --sequesterRsrc --keepParent "$APP_NAME.app" "$ZIP_PATH")
 
 echo "==> Creating DMG image: $DMG_PATH"
-if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null 2>&1; then
+if hdiutil create -volname "$APP_NAME $VERSION" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null 2>&1; then
   DMG_OK=1
 else
   DMG_OK=0

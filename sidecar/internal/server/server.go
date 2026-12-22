@@ -6,11 +6,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/u2takey/cifm/sidecar/internal/provider"
 	"github.com/u2takey/cifm/sidecar/internal/sodasigner"
 	"github.com/u2takey/cifm/sidecar/internal/store"
 )
+
+type favCacheEntry struct {
+	tracks    []provider.Track
+	expiresAt time.Time
+}
 
 type Server struct {
 	store     *store.Store
@@ -18,6 +24,9 @@ type Server struct {
 	providers map[provider.Source]provider.Provider
 	soda      *provider.SodaProvider
 	mux       *http.ServeMux
+
+	favMu    sync.Mutex
+	favCache map[provider.Source]favCacheEntry
 }
 
 func New(st *store.Store, signer *sodasigner.Signer, internalBaseURL string) *Server {
@@ -34,7 +43,8 @@ func New(st *store.Store, signer *sodasigner.Signer, internalBaseURL string) *Se
 			provider.SourceQQ:      qqp,
 			provider.SourceSoda:    sp,
 		},
-		mux: http.NewServeMux(),
+		mux:      http.NewServeMux(),
+		favCache: make(map[provider.Source]favCacheEntry),
 	}
 	s.registerRoutes()
 	return s
@@ -52,6 +62,7 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("GET /api/v1/providers/status", s.handleStatus)
+	s.mux.HandleFunc("GET /api/v1/favorites", s.handleAggregatedFavorites)
 	s.mux.HandleFunc("POST /api/v1/providers/{source}/cookie", s.handleSetCookie)
 	s.mux.HandleFunc("POST /api/v1/providers/{source}/login/qr", s.handleCreateQR)
 	s.mux.HandleFunc("GET /api/v1/providers/{source}/login/qr/{key}", s.handleCheckQR)
@@ -60,6 +71,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/providers/{source}/lyrics/{id}", s.handleLyrics)
 	s.mux.HandleFunc("GET /api/v1/providers/soda/audio/{id}", s.handleSodaAudio)
 	s.mux.HandleFunc("POST /api/v1/providers/{source}/feedback", s.handleFeedback)
+	s.mux.HandleFunc("POST /api/v1/providers/{source}/scrobble", s.handleScrobble)
 	s.mux.HandleFunc("GET /api/v1/providers/{source}/search", s.handleSearch)
 }
 
@@ -105,6 +117,7 @@ func (s *Server) handleSetCookie(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateFavCache(p.Source())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": p.Status(r.Context()),
@@ -225,11 +238,44 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if req.Action == provider.ActionLike || req.Action == provider.ActionUnlike {
+		s.invalidateFavCache(p.Source())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"source":   p.Source(),
 		"track_id": req.TrackID,
 		"action":   req.Action,
+	})
+}
+
+func (s *Server) handleScrobble(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.getProvider(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		TrackID   string `json:"track_id"`
+		PlayedSec int    `json:"played_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TrackID) == "" {
+		writeError(w, http.StatusBadRequest, "track_id is required")
+		return
+	}
+	if err := p.ReportPlay(r.Context(), req.TrackID, req.PlayedSec); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"source":     p.Source(),
+		"track_id":   req.TrackID,
+		"played_sec": req.PlayedSec,
 	})
 }
 
@@ -258,6 +304,102 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		"source": p.Source(),
 		"count":  len(tracks),
 		"tracks": tracks,
+	})
+}
+
+func (s *Server) invalidateFavCache(src provider.Source) {
+	s.favMu.Lock()
+	delete(s.favCache, src)
+	s.favMu.Unlock()
+}
+
+func (s *Server) handleAggregatedFavorites(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+
+	defaultOrder := []provider.Source{provider.SourceNetease, provider.SourceQQ, provider.SourceSoda}
+	var sources []provider.Source
+	if raw := strings.TrimSpace(r.URL.Query().Get("sources")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			src := provider.Source(strings.ToLower(strings.TrimSpace(part)))
+			if _, ok := s.providers[src]; ok {
+				sources = append(sources, src)
+			}
+		}
+	}
+	if len(sources) == 0 {
+		sources = defaultOrder
+	}
+
+	type fetchRes struct {
+		src    provider.Source
+		tracks []provider.Track
+		err    error
+	}
+	results := make([]fetchRes, len(sources))
+	var wg sync.WaitGroup
+
+	for i, src := range sources {
+		if s.store.GetCookie(string(src)) == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, src provider.Source, p provider.Provider) {
+			defer wg.Done()
+			if !refresh {
+				s.favMu.Lock()
+				cached, ok := s.favCache[src]
+				s.favMu.Unlock()
+				if ok && time.Now().Before(cached.expiresAt) {
+					results[idx] = fetchRes{src: src, tracks: cached.tracks}
+					return
+				}
+			}
+			tracks, err := p.FetchFavorites(r.Context())
+			if err == nil {
+				s.favMu.Lock()
+				s.favCache[src] = favCacheEntry{
+					tracks:    tracks,
+					expiresAt: time.Now().Add(5 * time.Minute),
+				}
+				s.favMu.Unlock()
+			}
+			results[idx] = fetchRes{src: src, tracks: tracks, err: err}
+		}(i, src, s.providers[src])
+	}
+	wg.Wait()
+
+	counts := make(map[string]int, len(sources))
+	errMap := make(map[string]string)
+	var allTracks []provider.Track
+
+	// Interleave tracks across sources so the flattened list starts evenly mixed even before shuffling.
+	maxLen := 0
+	for _, res := range results {
+		if res.src == "" {
+			continue
+		}
+		if res.err != nil {
+			errMap[string(res.src)] = res.err.Error()
+			continue
+		}
+		counts[string(res.src)] = len(res.tracks)
+		if len(res.tracks) > maxLen {
+			maxLen = len(res.tracks)
+		}
+	}
+	for row := 0; row < maxLen; row++ {
+		for _, res := range results {
+			if res.err == nil && row < len(res.tracks) {
+				allTracks = append(allTracks, res.tracks[row])
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total":  len(allTracks),
+		"counts": counts,
+		"errors": errMap,
+		"tracks": allTracks,
 	})
 }
 

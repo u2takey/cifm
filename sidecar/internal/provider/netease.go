@@ -104,24 +104,34 @@ func (p *NeteaseProvider) FetchFeed(ctx context.Context, mode string, limit int)
 		return p.fetchDailyRecommend(ctx, ck, limit)
 	}
 	if m == "favorites" {
-		if tracks, err := p.fetchFavorites(ck, limit); err == nil && len(tracks) > 0 {
-			return tracks, nil
+		tracks, err := p.FetchFavorites(ctx)
+		if err != nil {
+			return nil, err
 		}
+		return shuffleTracks(tracks, limit), nil
 	}
 	return p.fetchPersonalFM(ctx, ck, limit)
 }
 
-func (p *NeteaseProvider) fetchFavorites(ck string, limit int) ([]Track, error) {
-	client := netease.New(ck)
-	pls, err := client.GetUserPlaylists(1, 5)
-	if err != nil || len(pls) == 0 {
-		return nil, err
+func (p *NeteaseProvider) FetchFavorites(_ context.Context) ([]Track, error) {
+	ck := p.cookie()
+	if ck == "" {
+		return nil, errors.New("netease 未登录")
 	}
-	songs, err := client.GetPlaylistSongs(pls[0].ID)
+	client := netease.New(ck)
+	pls, err := client.GetUserPlaylists(1, 20)
 	if err != nil {
 		return nil, err
 	}
-	return shuffleAndConvertSongs(SourceNetease, songs, limit), nil
+	pl := pickFavoritePlaylist(pls)
+	if pl == nil {
+		return nil, errors.New("netease 未找到我喜欢的音乐歌单")
+	}
+	songs, err := client.GetPlaylistSongs(pl.ID)
+	if err != nil {
+		return nil, err
+	}
+	return convertFavoriteSongs(SourceNetease, songs, pl.Name), nil
 }
 
 func (p *NeteaseProvider) GetLyrics(_ context.Context, trackID string) (string, error) {
@@ -356,6 +366,55 @@ func (p *NeteaseProvider) SendFeedback(ctx context.Context, trackID string, acti
 	return nil
 }
 
+func (p *NeteaseProvider) ReportPlay(ctx context.Context, trackID string, playedSec int) error {
+	ck := p.cookie()
+	if ck == "" {
+		return errors.New("netease 未登录，无法上报播放记录")
+	}
+	idNum, err := strconv.ParseInt(strings.TrimSpace(trackID), 10, 64)
+	if err != nil || idNum <= 0 {
+		return fmt.Errorf("invalid netease track id: %s", trackID)
+	}
+	if playedSec < 1 {
+		playedSec = 1
+	}
+	logsBytes, err := json.Marshal([]map[string]any{
+		{
+			"action": "play",
+			"json": map[string]any{
+				"download": 0,
+				"end":      "playend",
+				"id":       idNum,
+				"sourceId": "",
+				"time":     playedSec,
+				"type":     "song",
+				"wifi":     0,
+				"source":   "list",
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	body, err := p.postWeAPI(ctx, "https://music.163.com/weapi/feedback/weblog", ck, map[string]any{
+		"logs": string(logsBytes),
+	})
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Code int    `json:"code"`
+		Msg  string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return fmt.Errorf("netease scrobble parse error: %w", err)
+	}
+	if resp.Code != 200 {
+		return fmt.Errorf("netease scrobble error: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
 func (p *NeteaseProvider) Search(_ context.Context, keyword string, limit int) ([]Track, error) {
 	songs, err := netease.New(p.cookie()).Search(keyword)
 	if err != nil {
@@ -430,11 +489,14 @@ func mapQRStatus(s model.QRLoginStatus) string {
 	}
 }
 
-func shuffleAndConvertSongs(src Source, songs []model.Song, limit int) []Track {
-	cp := make([]model.Song, len(songs))
-	copy(cp, songs)
+func shuffleTracks(tracks []Track, limit int) []Track {
+	cp := make([]Track, len(tracks))
+	copy(cp, tracks)
 	rand.Shuffle(len(cp), func(i, j int) { cp[i], cp[j] = cp[j], cp[i] })
-	return convertSongs(src, cp, limit)
+	if limit > 0 && len(cp) > limit {
+		return cp[:limit]
+	}
+	return cp
 }
 
 func convertSongs(src Source, songs []model.Song, limit int) []Track {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/guohuiyuan/music-lib/model"
 )
 
 func TestParseSodaVideoModelQualitySelection(t *testing.T) {
@@ -98,5 +100,17 @@ func TestDetectAudioContentType(t *testing.T) {
 	}
 	if got := detectAudioContentType(".mp3", nil); got != "audio/mpeg" {
 		t.Fatalf("expected audio/mpeg for mp3 ext, got %q", got)
+	}
+}
+
+func TestPickFavoritePlaylist(t *testing.T) {
+	pls := []model.Playlist{
+		{ID: "1", Name: "跑步歌单"},
+		{ID: "2", Name: "Leo喜欢的音乐"},
+		{ID: "3", Name: "工作 BGM"},
+	}
+	picked := pickFavoritePlaylist(pls)
+	if picked == nil || picked.ID != "2" {
+		t.Fatalf("expected playlist 2, got %+v", picked)
 	}
 }

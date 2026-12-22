@@ -13,7 +13,7 @@ public enum RadioChannelMode: String, Codable, CaseIterable, Identifiable, Senda
     public var displayName: String {
         switch self {
         case .mixed: return "随心混排"
-        case .favorites: return "红心收藏"
+        case .favorites: return "我喜欢的音乐"
         case .daily: return "每日推荐"
         case .singleNetease: return "仅网易云"
         case .singleQQ: return "仅 QQ"

@@ -40,6 +40,28 @@ public struct QRLoginResult: Codable, Equatable, Sendable {
     public let message: String?
 }
 
+public struct AggregatedFavorites: Codable, Equatable, Sendable {
+    public let total: Int
+    public let counts: [String: Int]
+    public let errors: [String: String]
+    public let tracks: [Track]
+
+    public init(total: Int = 0, counts: [String: Int] = [:], errors: [String: String] = [:], tracks: [Track] = []) {
+        self.total = total
+        self.counts = counts
+        self.errors = errors
+        self.tracks = tracks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
+        self.counts = try c.decodeIfPresent([String: Int].self, forKey: .counts) ?? [:]
+        self.errors = try c.decodeIfPresent([String: String].self, forKey: .errors) ?? [:]
+        self.tracks = try c.decodeIfPresent([Track].self, forKey: .tracks) ?? []
+    }
+}
+
 public enum SidecarError: Error, LocalizedError {
     case invalidURL
     case httpError(Int, String)
@@ -142,6 +164,21 @@ public actor SidecarClient {
         return res.tracks
     }
 
+    public func fetchAggregatedFavorites(sources: [MusicSource]? = nil, refresh: Bool = false) async throws -> AggregatedFavorites {
+        var query: [URLQueryItem] = []
+        if let sources, !sources.isEmpty {
+            query.append(URLQueryItem(name: "sources", value: sources.map(\.rawValue).joined(separator: ",")))
+        }
+        if refresh {
+            query.append(URLQueryItem(name: "refresh", value: "1"))
+        }
+        return try await request(
+            method: "GET",
+            path: "/api/v1/favorites",
+            query: query
+        )
+    }
+
     public func getStream(source: MusicSource, trackId: String, quality: String? = nil) async throws -> StreamInfo {
         var query: [URLQueryItem] = []
         if let quality, !quality.isEmpty {
@@ -175,6 +212,19 @@ public actor SidecarClient {
             method: "POST",
             path: "/api/v1/providers/\(source.rawValue)/feedback",
             body: Body(track_id: trackId, action: action)
+        )
+    }
+
+    public func scrobble(source: MusicSource, trackId: String, playedSec: Int) async throws {
+        struct Body: Encodable {
+            let track_id: String
+            let played_sec: Int
+        }
+        struct Resp: Decodable { let ok: Bool }
+        let _: Resp = try await request(
+            method: "POST",
+            path: "/api/v1/providers/\(source.rawValue)/scrobble",
+            body: Body(track_id: trackId, played_sec: playedSec)
         )
     }
 

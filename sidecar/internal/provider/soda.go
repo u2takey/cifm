@@ -30,6 +30,7 @@ const (
 	sodaCollectMediaPath = "/luna/pc/me/collection/media"
 	sodaUncollectPath    = "/luna/pc/me/collection/media/delete"
 	sodaDislikePath      = "/luna/dislike"
+	sodaRecentlyPlayed   = "/luna/pc/me/recently-played-media"
 )
 
 type decryptedAudioEntry struct {
@@ -198,10 +199,12 @@ func (p *SodaProvider) FetchFeed(ctx context.Context, mode string, limit int) ([
 		limit = 15
 	}
 	m := strings.ToLower(strings.TrimSpace(mode))
-	if m == "favorites" && p.cookie() != "" {
-		if tracks, err := p.fetchFavorites(limit); err == nil && len(tracks) > 0 {
-			return tracks, nil
+	if m == "favorites" {
+		tracks, err := p.FetchFavorites(ctx)
+		if err != nil {
+			return nil, err
 		}
+		return shuffleTracks(tracks, limit), nil
 	}
 	// Primary: signed POST /luna/pc/feed/song-tab personalized single-track feed when logged in.
 	if p.cookie() != "" && m != "discovery" && m != "daily" {
@@ -213,17 +216,24 @@ func (p *SodaProvider) FetchFeed(ctx context.Context, mode string, limit int) ([
 	return p.fetchDiscoveryFallback(limit)
 }
 
-func (p *SodaProvider) fetchFavorites(limit int) ([]Track, error) {
-	client := p.newClient()
-	pls, err := client.GetUserPlaylists(1, 5)
-	if err != nil || len(pls) == 0 {
-		return nil, err
+func (p *SodaProvider) FetchFavorites(_ context.Context) ([]Track, error) {
+	if p.cookie() == "" {
+		return nil, errors.New("soda 未登录")
 	}
-	songs, err := client.GetPlaylistSongs(pls[0].ID)
+	client := p.newClient()
+	pls, err := client.GetUserPlaylists(1, 20)
 	if err != nil {
 		return nil, err
 	}
-	return shuffleAndConvertSongs(SourceSoda, songs, limit), nil
+	pl := pickFavoritePlaylist(pls)
+	if pl == nil {
+		return nil, errors.New("soda 未找到我喜欢的音乐歌单")
+	}
+	songs, err := client.GetPlaylistSongs(pl.ID)
+	if err != nil {
+		return nil, err
+	}
+	return convertFavoriteSongs(SourceSoda, songs, pl.Name), nil
 }
 
 func (p *SodaProvider) GetLyrics(_ context.Context, trackID string) (string, error) {
@@ -257,7 +267,9 @@ func (p *SodaProvider) fetchSongTabFeed(ctx context.Context, limit int) ([]Track
 			Type   string `json:"type"`
 			Entity struct {
 				TrackWrapper *struct {
-					Track sodaFeedTrack `json:"track"`
+					Track         sodaFeedTrack      `json:"track"`
+					SongMakerTeam *sodaSongMakerTeam `json:"song_maker_team"`
+					Stats         *sodaTrackStats    `json:"stats"`
 				} `json:"track_wrapper"`
 				Track *sodaFeedTrack `json:"track"`
 			} `json:"entity"`
@@ -277,8 +289,12 @@ func (p *SodaProvider) fetchSongTabFeed(ctx context.Context, limit int) ([]Track
 			continue
 		}
 		var tr *sodaFeedTrack
+		var wrapperSMT *sodaSongMakerTeam
+		var wrapperStats *sodaTrackStats
 		if item.Entity.TrackWrapper != nil && item.Entity.TrackWrapper.Track.ID != "" {
 			tr = &item.Entity.TrackWrapper.Track
+			wrapperSMT = item.Entity.TrackWrapper.SongMakerTeam
+			wrapperStats = item.Entity.TrackWrapper.Stats
 		} else if item.Entity.Track != nil && item.Entity.Track.ID != "" {
 			tr = item.Entity.Track
 		}
@@ -301,6 +317,44 @@ func (p *SodaProvider) fetchSongTabFeed(ctx context.Context, limit int) ([]Track
 			}
 		}
 		cover := tr.Album.URLCover.firstURL()
+		extra := map[string]string{
+			"feed_mode":           "song_tab",
+			"track_id":            tr.ID,
+			"has_song_maker_team": "1",
+		}
+		if tr.Album.ReleaseDate > 0 {
+			extra["release_date"] = fmt.Sprintf("%d", tr.Album.ReleaseDate)
+		}
+		smt := tr.SongMakerTeam
+		if smt == nil {
+			smt = wrapperSMT
+		}
+		if smt != nil {
+			if cs := joinSodaMakerNames(smt.Composers); cs != "" {
+				extra["composers"] = cs
+			}
+			if ls := joinSodaMakerNames(smt.Lyricists); ls != "" {
+				extra["lyricists"] = ls
+			}
+		}
+		st := tr.Stats
+		if st == nil {
+			st = wrapperStats
+		}
+		if st != nil {
+			extra["count_collected"] = fmt.Sprintf("%d", st.CountCollected)
+			extra["count_comment"] = fmt.Sprintf("%d", st.CountComment)
+		}
+		trimmedAudition := strings.TrimSpace(string(tr.AuditionInfo))
+		if trimmedAudition != "" && trimmedAudition != "null" {
+			extra["has_audition_info"] = "1"
+		} else {
+			extra["has_audition_info"] = "0"
+		}
+		if tr.SimID > 0 {
+			extra["sim_id"] = fmt.Sprintf("%d", tr.SimID)
+		}
+
 		tracks = append(tracks, Track{
 			Source:      SourceSoda,
 			ID:          tr.ID,
@@ -312,10 +366,7 @@ func (p *SodaProvider) fetchSongTabFeed(ctx context.Context, limit int) ([]Track
 			CoverURL:    cover,
 			Link:        fmt.Sprintf("https://www.qishui.com/track/%s", tr.ID),
 			IsVIP:       tr.LabelInfo.OnlyVipPlayable || tr.LabelInfo.OnlyVipDownloadable,
-			Extra: map[string]string{
-				"feed_mode": "song_tab",
-				"track_id":  tr.ID,
-			},
+			Extra:       extra,
 		})
 		if len(tracks) >= limit {
 			break
@@ -327,6 +378,31 @@ func (p *SodaProvider) fetchSongTabFeed(ctx context.Context, limit int) ([]Track
 	return tracks, nil
 }
 
+type sodaMakerPerson struct {
+	Name string `json:"name"`
+}
+
+type sodaSongMakerTeam struct {
+	Composers []sodaMakerPerson `json:"composers"`
+	Lyricists []sodaMakerPerson `json:"lyricists"`
+}
+
+type sodaTrackStats struct {
+	CountCollected int `json:"count_collected"`
+	CountComment   int `json:"count_comment"`
+	CountShared    int `json:"count_shared"`
+}
+
+func joinSodaMakerNames(people []sodaMakerPerson) string {
+	out := make([]string, 0, len(people))
+	for _, p := range people {
+		if n := strings.TrimSpace(p.Name); n != "" {
+			out = append(out, n)
+		}
+	}
+	return strings.Join(out, "|")
+}
+
 type sodaFeedTrack struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -336,13 +412,18 @@ type sodaFeedTrack struct {
 		Name string `json:"name"`
 	} `json:"artists"`
 	Album struct {
-		Name     string        `json:"name"`
-		URLCover sodaImageInfo `json:"url_cover"`
+		Name        string        `json:"name"`
+		ReleaseDate int64         `json:"release_date"`
+		URLCover    sodaImageInfo `json:"url_cover"`
 	} `json:"album"`
 	LabelInfo struct {
 		OnlyVipPlayable     bool `json:"only_vip_playable"`
 		OnlyVipDownloadable bool `json:"only_vip_downloadable"`
 	} `json:"label_info"`
+	SongMakerTeam *sodaSongMakerTeam `json:"song_maker_team"`
+	Stats         *sodaTrackStats    `json:"stats"`
+	AuditionInfo  json.RawMessage    `json:"audition_info"`
+	SimID         int64              `json:"sim_id"`
 }
 
 type sodaImageInfo struct {
@@ -849,6 +930,34 @@ func (p *SodaProvider) SendFeedback(ctx context.Context, trackID string, action 
 	}
 	if resp.StatusCode != 0 {
 		return fmt.Errorf("soda feedback error: code=%d msg=%s", resp.StatusCode, resp.StatusInfo.StatusMsg)
+	}
+	return nil
+}
+
+func (p *SodaProvider) ReportPlay(ctx context.Context, trackID string, _ int) error {
+	if p.cookie() == "" {
+		return errors.New("soda 未登录，无法上报播放记录")
+	}
+	payload := map[string]any{
+		"media": []map[string]string{
+			{"id": trackID, "type": "track"},
+		},
+	}
+	raw, err := p.pcPostJSON(ctx, sodaRecentlyPlayed, payload)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		StatusCode int `json:"status_code"`
+		StatusInfo struct {
+			StatusMsg string `json:"status_msg"`
+		} `json:"status_info"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("soda scrobble parse error: %w", err)
+	}
+	if resp.StatusCode != 0 {
+		return fmt.Errorf("soda scrobble error: code=%d msg=%s", resp.StatusCode, resp.StatusInfo.StatusMsg)
 	}
 	return nil
 }

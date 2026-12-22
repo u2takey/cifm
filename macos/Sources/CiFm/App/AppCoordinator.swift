@@ -10,6 +10,7 @@ public enum NotchState: Equatable {
 }
 
 public enum ExpandedTab: String, CaseIterable {
+    case favorites = "喜欢"
     case lyrics = "歌词"
     case playHistory = "历史"
     case skipHistory = "已跳过"
@@ -35,6 +36,12 @@ public final class AppCoordinator: ObservableObject {
 
     // Lyrics
     @Published public var currentLyrics: [LyricLine] = []
+
+    // Aggregated Favorites across NetEase / QQ / Soda
+    @Published public var favoriteTracks: [Track] = []
+    @Published public var favoriteCounts: [MusicSource: Int] = [:]
+    @Published public var isLoadingFavorites: Bool = false
+    @Published public var favoritesError: String?
 
     // Stats, History & Rules
     @Published public var sourceStats: [SourceStats] = []
@@ -68,6 +75,7 @@ public final class AppCoordinator: ObservableObject {
     private var qrPollTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var scrobbleTask: Task<Void, Never>?
     private var cookieRefreshTask: Task<Void, Never>?
 
     public var canPlayPrevious: Bool { !previousStack.isEmpty }
@@ -91,6 +99,7 @@ public final class AppCoordinator: ObservableObject {
 
         bindPlayerCallbacks()
         applyGlobalHotKeys()
+        restoreCachedFavorites()
         refreshStats()
     }
 
@@ -107,6 +116,10 @@ public final class AppCoordinator: ObservableObject {
             if settings.silentSodaCookieRefresh {
                 await refreshSodaCookieSilentlyIfNeeded()
                 startPeriodicCookieRefresh()
+            }
+            // Silently refresh persisted favorites cache in background if missing or stale (> 30 min)
+            if shouldBackgroundRefreshFavorites() {
+                Task { await self.loadFavorites(forceRefresh: true, silent: true) }
             }
             statusMessage = "已就绪"
         } else {
@@ -125,6 +138,7 @@ public final class AppCoordinator: ObservableObject {
         qrPollTask?.cancel()
         lyricsTask?.cancel()
         prefetchTask?.cancel()
+        scrobbleTask?.cancel()
         cookieRefreshTask?.cancel()
         hotKeys.unregister()
         player.stop()
@@ -369,14 +383,126 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Aggregated Favorites ("我喜欢的音乐")
+
+    private func restoreCachedFavorites() {
+        guard let cached = database.loadFavoritesSnapshot() else { return }
+        applyFavoritesSnapshot(cached.snapshot, vipSources: [])
+    }
+
+    private func shouldBackgroundRefreshFavorites() -> Bool {
+        guard let cached = database.loadFavoritesSnapshot() else { return true }
+        return Date().timeIntervalSince(cached.updatedAt) > 30 * 60
+    }
+
+    private func applyFavoritesSnapshot(_ agg: AggregatedFavorites, vipSources: Set<MusicSource>) {
+        let flattened = RadioMixer.flattenAndDeduplicateFavorites(agg.tracks, vipSources: vipSources)
+        var counts: [MusicSource: Int] = [:]
+        for src in MusicSource.allCases {
+            if let c = agg.counts[src.rawValue] {
+                counts[src] = c
+            }
+        }
+        self.favoriteCounts = counts
+        self.favoriteTracks = flattened
+        if flattened.isEmpty && !agg.errors.isEmpty {
+            self.favoritesError = agg.errors.values.joined(separator: "；")
+        } else {
+            self.favoritesError = nil
+        }
+    }
+
+    public func loadFavorites(forceRefresh: Bool = false, silent: Bool = false) async {
+        guard !isLoadingFavorites else { return }
+        if !forceRefresh && !favoriteTracks.isEmpty { return }
+
+        if !silent {
+            isLoadingFavorites = true
+            favoritesError = nil
+        }
+        defer {
+            if !silent { isLoadingFavorites = false }
+        }
+
+        do {
+            let agg = try await sidecar.fetchAggregatedFavorites(refresh: forceRefresh)
+            let vips = await mixer.currentVIPSources()
+            if !agg.tracks.isEmpty {
+                database.saveFavoritesSnapshot(agg)
+            }
+            applyFavoritesSnapshot(agg, vipSources: vips)
+        } catch {
+            if !silent {
+                self.favoritesError = error.localizedDescription
+            }
+        }
+    }
+
+    public func playAllFavoritesShuffled(from pool: [Track]? = nil) {
+        guard !isLoadingNext else { return }
+
+        if settings.radioChannel != .favorites {
+            var updated = settings
+            updated.radioChannel = .favorites
+            updateSettings(updated)
+        }
+
+        let tracksToPlay = pool ?? favoriteTracks
+        isLoadingNext = true
+        statusMessage = "正在打平随机播放我喜欢的音乐..."
+
+        Task {
+            defer { isLoadingNext = false }
+            var effectivePool = tracksToPlay
+            if effectivePool.isEmpty {
+                await loadFavorites(forceRefresh: false)
+                effectivePool = self.favoriteTracks
+            }
+            guard !effectivePool.isEmpty else {
+                statusMessage = "未获取到收藏歌曲，请先登录音乐平台"
+                return
+            }
+
+            await mixer.seedFavoritesQueue(excluding: nil, tracks: effectivePool, shuffled: true)
+            do {
+                let next = try await mixer.nextPlayable(settings: settings)
+                startPlaying(item: next, pushCurrentToStack: true)
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func playFavoriteTrack(_ track: Track, in pool: [Track]) {
+        guard !isLoadingNext else { return }
+
+        if settings.radioChannel != .favorites {
+            var updated = settings
+            updated.radioChannel = .favorites
+            updateSettings(updated)
+        }
+
+        isLoadingNext = true
+        statusMessage = "正在播放「\(track.name)」..."
+
+        Task {
+            defer { isLoadingNext = false }
+            await mixer.seedFavoritesQueue(excluding: track, tracks: pool, shuffled: true)
+            if let playable = await mixer.resolveSpecificTrack(track, settings: settings) {
+                startPlaying(item: playable, pushCurrentToStack: true)
+            } else {
+                statusMessage = "无法播放「\(track.name)」，已自动尝试下一首"
+                if let next = try? await mixer.nextPlayable(settings: settings) {
+                    startPlaying(item: next, pushCurrentToStack: true)
+                }
+            }
+        }
+    }
+
     public func playNext(reason: PlayOutcome = .manualSkip) {
         guard !isLoadingNext else { return }
 
-        if currentEventId > 0 {
-            let listened = Int(player.currentTimeSec)
-            database.finishPlayEvent(id: currentEventId, outcome: reason, listenedSec: listened)
-            currentEventId = -1
-        }
+        finishCurrentPlayEvent(outcome: reason)
 
         isLoadingNext = true
         currentLiked = false
@@ -393,12 +519,27 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func startPlaying(item: PlayableItem, pushCurrentToStack: Bool) {
-        if currentEventId > 0 {
-            let listened = Int(player.currentTimeSec)
-            database.finishPlayEvent(id: currentEventId, outcome: .manualSkip, listenedSec: listened)
-            currentEventId = -1
+    private func finishCurrentPlayEvent(outcome: PlayOutcome) {
+        guard currentEventId > 0 else { return }
+        let listened = Int(player.currentTimeSec)
+        database.finishPlayEvent(id: currentEventId, outcome: outcome, listenedSec: listened)
+        currentEventId = -1
+
+        // Report final listening duration to NetEase when user listened >= 15s (or completed).
+        if let item = currentItem,
+           item.playbackTrack.source == .netease,
+           (outcome == .completed || listened >= 15) {
+            let trackId = item.playbackTrack.id
+            let duration = max(listened, item.recommendedTrack.durationSec)
+            let reportedSec = outcome == .completed ? duration : listened
+            Task {
+                try? await sidecar.scrobble(source: .netease, trackId: trackId, playedSec: reportedSec)
+            }
         }
+    }
+
+    private func startPlaying(item: PlayableItem, pushCurrentToStack: Bool) {
+        finishCurrentPlayEvent(outcome: .manualSkip)
         if pushCurrentToStack, let existing = currentItem {
             previousStack.append(existing)
             if previousStack.count > 30 {
@@ -407,7 +548,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         self.currentItem = item
-        self.currentLiked = false
+        self.currentLiked = (settings.radioChannel == .favorites || item.recommendedTrack.extra?["feed_mode"] == "favorites")
         self.currentLyrics = []
         self.currentEventId = database.insertPlayEvent(
             recommendedTrack: item.recommendedTrack,
@@ -455,8 +596,22 @@ public final class AppCoordinator: ObservableObject {
         }
 
         fetchLyrics(for: item)
+        scheduleScrobble(for: item, eventId: currentEventId)
         schedulePrefetch()
         refreshStats()
+    }
+
+    private func scheduleScrobble(for item: PlayableItem, eventId: Int64) {
+        scrobbleTask?.cancel()
+        let source = item.playbackTrack.source
+        let trackId = item.playbackTrack.id
+        scrobbleTask = Task {
+            // Wait 5s so immediate skips don't pollute upstream "Recently Played".
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, self.currentEventId == eventId else { return }
+            let played = max(5, Int(self.player.currentTimeSec))
+            try? await sidecar.scrobble(source: source, trackId: trackId, playedSec: played)
+        }
     }
 
     private func fetchLyrics(for item: PlayableItem) {
@@ -517,6 +672,7 @@ public final class AppCoordinator: ObservableObject {
                 }
                 statusMessage = msg
                 refreshStats()
+                Task { await self.loadFavorites(forceRefresh: true, silent: true) }
             } catch {
                 statusMessage = "同步\(targetSource.shortBadge)失败: \(error.localizedDescription)"
             }
@@ -531,11 +687,15 @@ public final class AppCoordinator: ObservableObject {
         let targetSource = item.playbackTrack.source
         let targetTrackId = item.playbackTrack.id
 
-        Task {
-            try? await sidecar.sendFeedback(source: targetSource, trackId: targetTrackId, action: .dislike)
-        }
-        statusMessage = "已点踩（同步至\(targetSource.shortBadge)）"
         playNext(reason: .disliked)
+        Task {
+            do {
+                try await sidecar.sendFeedback(source: targetSource, trackId: targetTrackId, action: .dislike)
+                statusMessage = "已点踩（已同步至\(targetSource.shortBadge)）"
+            } catch {
+                statusMessage = "同步\(targetSource.shortBadge)点踩失败: \(error.localizedDescription)"
+            }
+        }
     }
 
     public func markCurrentAsAIAndSkip() {
@@ -592,6 +752,7 @@ public final class AppCoordinator: ObservableObject {
             let st = try await sidecar.setCookie(source: source, cookie: cookie)
             await refreshProviderStatuses()
             await mixer.clearQueue()
+            Task { await self.loadFavorites(forceRefresh: true, silent: true) }
             return st.detail ?? "Cookie 已保存"
         } catch {
             return "导入失败: \(error.localizedDescription)"

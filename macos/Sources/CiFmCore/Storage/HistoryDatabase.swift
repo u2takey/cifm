@@ -80,6 +80,12 @@ public final class HistoryDatabase: @unchecked Sendable {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_llm_cache_artist ON llm_cache(artist_name);
+
+        CREATE TABLE IF NOT EXISTS favorites_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
         """)
     }
 
@@ -604,6 +610,50 @@ public final class HistoryDatabase: @unchecked Sendable {
     public func clearLLMCache() {
         queue.sync {
             exec("DELETE FROM llm_cache;")
+        }
+    }
+
+    // MARK: - Persistent Favorites Cache
+
+    public func saveFavoritesSnapshot(_ snapshot: AggregatedFavorites) {
+        guard let data = try? JSONEncoder().encode(snapshot),
+              let json = String(data: data, encoding: .utf8) else { return }
+        queue.sync {
+            guard let db else { return }
+            let sql = """
+            INSERT OR REPLACE INTO favorites_cache (cache_key, payload, updated_at)
+            VALUES ('all', ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, json)
+            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+            sqlite3_step(stmt)
+        }
+    }
+
+    public func loadFavoritesSnapshot() -> (snapshot: AggregatedFavorites, updatedAt: Date)? {
+        queue.sync {
+            guard let db else { return nil }
+            let sql = "SELECT payload, updated_at FROM favorites_cache WHERE cache_key = 'all';"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW,
+                  let payload = readText(stmt, 0),
+                  let data = payload.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(AggregatedFavorites.self, from: data) else {
+                return nil
+            }
+            let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+            return (decoded, updatedAt)
+        }
+    }
+
+    public func clearFavoritesSnapshot() {
+        queue.sync {
+            exec("DELETE FROM favorites_cache;")
         }
     }
 

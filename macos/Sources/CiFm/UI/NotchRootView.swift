@@ -410,6 +410,7 @@ struct NotchRootView: View {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         coordinator.expandedTab = tab
                     }
+                    if tab == .favorites { Task { await coordinator.loadFavorites() } }
                     if tab == .accounts { Task { await coordinator.refreshProviderStatuses() } }
                     if tab == .playHistory || tab == .skipHistory || tab == .stats { coordinator.refreshStats() }
                 } label: {
@@ -448,6 +449,8 @@ struct NotchRootView: View {
     @ViewBuilder
     private var tabContent: some View {
         switch coordinator.expandedTab {
+        case .favorites:
+            FavoritesTabView(coordinator: coordinator)
         case .lyrics:
             LyricsTabView(coordinator: coordinator, player: player)
         case .playHistory:

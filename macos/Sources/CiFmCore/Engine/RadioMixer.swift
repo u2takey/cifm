@@ -12,6 +12,7 @@ public actor RadioMixer {
     private var candidateQueue: [Track] = []
     private var seenFingerprints: Set<String> = []
     private var activeSources: [MusicSource] = []
+    private var vipSources: Set<MusicSource> = []
     private var prefetchedItem: PlayableItem?
     private var isPrefetching: Bool = false
 
@@ -29,6 +30,55 @@ public actor RadioMixer {
     public func updateActiveSources(_ statuses: [ProviderStatus]) {
         let loggedIn = statuses.filter(\.loggedIn).map(\.source)
         self.activeSources = loggedIn.isEmpty ? [.soda] : loggedIn
+        self.vipSources = Set(statuses.filter { $0.loggedIn && $0.isVIP }.map(\.source))
+    }
+
+    public func currentVIPSources() -> Set<MusicSource> {
+        vipSources
+    }
+
+    /// Flattens and deduplicates favorites across NetEase / QQ / Soda.
+    /// When the same song is favorited on multiple platforms, prefers a VIP platform copy.
+    public static func flattenAndDeduplicateFavorites(
+        _ tracks: [Track],
+        vipSources: Set<MusicSource> = []
+    ) -> [Track] {
+        var indexByFP: [String: Int] = [:]
+        var result: [Track] = []
+        result.reserveCapacity(tracks.count)
+
+        for track in tracks {
+            let fp = track.dedupFingerprint
+            let key = fp.isEmpty ? track.uniqueKey : fp
+            if let existingIdx = indexByFP[key] {
+                let existing = result[existingIdx]
+                // Prefer a VIP source copy over a non-VIP copy to minimize preview fallbacks.
+                if !vipSources.contains(existing.source) && vipSources.contains(track.source) {
+                    result[existingIdx] = track
+                }
+            } else {
+                indexByFP[key] = result.count
+                result.append(track)
+            }
+        }
+        return result
+    }
+
+    /// Seeds the playback queue with the flattened favorites pool (optionally excluding the currently starting track).
+    public func seedFavoritesQueue(excluding current: Track? = nil, tracks: [Track], shuffled: Bool = true) {
+        let deduped = Self.flattenAndDeduplicateFavorites(tracks, vipSources: vipSources)
+        let currentFP = current?.dedupFingerprint
+        var pool = deduped.filter { t in
+            guard let current else { return true }
+            if t.uniqueKey == current.uniqueKey { return false }
+            if let currentFP, !currentFP.isEmpty, t.dedupFingerprint == currentFP { return false }
+            return true
+        }
+        if shuffled {
+            pool.shuffle()
+        }
+        self.candidateQueue = pool
+        self.prefetchedItem = nil
     }
 
     public func clearQueue() {
@@ -88,17 +138,30 @@ public actor RadioMixer {
 
             let candidate = candidateQueue.removeFirst()
 
-            // Pre-playback AI detection with circuit-breaker protection
-            let decision = await detector.evaluateFull(track: candidate, settings: settings)
-            if decision.action == .skip && !circuitBreaker.isTripped {
-                database.insertPlayEvent(
-                    recommendedTrack: candidate,
-                    playbackTrack: candidate,
-                    outcome: .autoSkipAI,
-                    decision: decision
+            // In "My Favorites" mode, trust the user's own liked songs and bypass AI auto-skip.
+            let decision: SkipDecision
+            if settings.radioChannel == .favorites {
+                decision = SkipDecision(
+                    trackKey: candidate.uniqueKey,
+                    action: .allow,
+                    score: 0,
+                    category: .human,
+                    source: .whitelist,
+                    reasons: ["我喜欢的音乐"]
                 )
-                _ = circuitBreaker.recordSkip(maxConsecutive: settings.maxConsecutiveAISkips)
-                continue
+            } else {
+                // Pre-playback AI detection with circuit-breaker protection
+                decision = await detector.evaluateFull(track: candidate, settings: settings)
+                if decision.action == .skip && !circuitBreaker.isTripped {
+                    database.insertPlayEvent(
+                        recommendedTrack: candidate,
+                        playbackTrack: candidate,
+                        outcome: .autoSkipAI,
+                        decision: decision
+                    )
+                    _ = circuitBreaker.recordSkip(maxConsecutive: settings.maxConsecutiveAISkips)
+                    continue
+                }
             }
 
             if let playable = await resolvePlayableItem(track: candidate, decision: decision, settings: settings) {
@@ -126,6 +189,30 @@ public actor RadioMixer {
 
     private func refillCandidates(settings: AppSettings) async {
         let sources = resolvedSources(settings: settings)
+
+        // Favorites mode: flatten all favorited tracks across enabled platforms, dedupe (preferring VIP), and shuffle evenly.
+        if settings.radioChannel == .favorites {
+            let sourceSet = Set(sources)
+            if let cached = database.loadFavoritesSnapshot() {
+                let matching = cached.snapshot.tracks.filter { sourceSet.contains($0.source) }
+                if !matching.isEmpty {
+                    var flattened = Self.flattenAndDeduplicateFavorites(matching, vipSources: vipSources)
+                    flattened.shuffle()
+                    candidateQueue.append(contentsOf: flattened)
+                    return
+                }
+            }
+            if let agg = try? await client.fetchAggregatedFavorites(sources: sources) {
+                if sources.count == MusicSource.allCases.count {
+                    database.saveFavoritesSnapshot(agg)
+                }
+                var flattened = Self.flattenAndDeduplicateFavorites(agg.tracks, vipSources: vipSources)
+                flattened.shuffle()
+                candidateQueue.append(contentsOf: flattened)
+            }
+            return
+        }
+
         let weights = computeWeights(for: sources, settings: settings)
         let feedMode = settings.radioChannel.feedModeParam
 

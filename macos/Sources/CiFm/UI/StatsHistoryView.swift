@@ -1,6 +1,205 @@
 import CiFmCore
 import SwiftUI
 
+struct FavoritesTabView: View {
+    @ObservedObject var coordinator: AppCoordinator
+    @State private var selectedSource: MusicSource? = nil
+    @State private var searchText: String = ""
+
+    private var filteredTracks: [Track] {
+        let bySource: [Track]
+        if let selectedSource {
+            bySource = coordinator.favoriteTracks.filter { $0.source == selectedSource }
+        } else {
+            bySource = coordinator.favoriteTracks
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return bySource }
+        return bySource.filter {
+            $0.name.lowercased().contains(q) || $0.artist.lowercased().contains(q)
+        }
+    }
+
+    private var summarySubtitle: String {
+        let parts = MusicSource.allCases.compactMap { src -> String? in
+            guard let c = coordinator.favoriteCounts[src], c > 0 else { return nil }
+            return "\(src.shortBadge) \(c)"
+        }
+        let total = coordinator.favoriteTracks.count
+        if parts.isEmpty {
+            return total > 0 ? "共 \(total) 首" : "三平台红心收藏打平"
+        }
+        return "去重 \(total) 首 · " + parts.joined(separator: " / ")
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            // Header: counts + Shuffle Play + Refresh
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("我喜欢的音乐")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                    Text(summarySubtitle)
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.45))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    coordinator.playAllFavoritesShuffled(from: filteredTracks.isEmpty ? nil : filteredTracks)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("打平随机播")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Color.white.opacity(0.92), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(coordinator.isLoadingFavorites || coordinator.isLoadingNext)
+
+                Button {
+                    Task { await coordinator.loadFavorites(forceRefresh: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(coordinator.isLoadingFavorites)
+                .help("重新同步三平台收藏")
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+
+            // Filter pills + search box
+            HStack(spacing: 5) {
+                filterChip(title: "全部", source: nil)
+                ForEach(MusicSource.allCases) { src in
+                    filterChip(title: src.shortBadge, source: src)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.38))
+                    TextField("筛选", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .frame(width: 112)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+            .padding(.horizontal, 14)
+
+            // Track list / loading / empty state
+            if coordinator.isLoadingFavorites && coordinator.favoriteTracks.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在拉取三平台收藏歌单…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredTracks.isEmpty {
+                let msg = coordinator.favoritesError ?? (coordinator.favoriteTracks.isEmpty ? "暂无收藏歌曲\n请先在「账号」Tab 登录音乐平台" : "未找到匹配的收藏歌曲")
+                emptyState(icon: "heart", text: msg)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 5) {
+                        ForEach(filteredTracks, id: \.uniqueKey) { track in
+                            let isCurrent = coordinator.currentItem?.recommendedTrack.uniqueKey == track.uniqueKey
+                                || coordinator.currentItem?.playbackTrack.uniqueKey == track.uniqueKey
+                            Button {
+                                coordinator.playFavoriteTrack(track, in: filteredTracks)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ArtworkView(url: track.coverURL, size: 32, cornerRadius: 6)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(track.name)
+                                                .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
+                                                .foregroundStyle(isCurrent ? .white : .white.opacity(0.90))
+                                                .lineLimit(1)
+
+                                            Text(track.source.shortBadge)
+                                                .font(.system(size: 8.5, weight: .medium))
+                                                .padding(.horizontal, 4.5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.white.opacity(0.08), in: Capsule())
+                                                .foregroundStyle(.white.opacity(0.62))
+                                        }
+
+                                        Text(track.artist)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.white.opacity(0.48))
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    if isCurrent {
+                                        Image(systemName: "waveform")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(Color(hex: "#34C759"))
+                                    } else if track.durationSec > 0 {
+                                        Text(String(format: "%d:%02d", track.durationSec / 60, track.durationSec % 60))
+                                            .font(.system(size: 9.5).monospacedDigit())
+                                            .foregroundStyle(.white.opacity(0.35))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(isCurrent ? Color.white.opacity(0.10) : Color.white.opacity(0.045))
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                }
+            }
+        }
+        .onAppear {
+            if coordinator.favoriteTracks.isEmpty {
+                Task { await coordinator.loadFavorites() }
+            }
+        }
+    }
+
+    private func filterChip(title: String, source: MusicSource?) -> some View {
+        let active = selectedSource == source
+        return Button {
+            selectedSource = source
+        } label: {
+            Text(title)
+                .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? .black : .white.opacity(0.65))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(active ? Color.white.opacity(0.90) : Color.white.opacity(0.07), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct PlayHistoryTabView: View {
     @ObservedObject var coordinator: AppCoordinator
 
